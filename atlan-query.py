@@ -170,6 +170,7 @@ def build_filter(code, schema_qns):
 
 class SkipProduct(Exception):
     """Raised when a product doesn't match the expected pattern, so the script leaves it alone."""
+    code = None                           # filled in once the product's code is known, so --only can report the skip
 
 
 def find_row(block, keys):
@@ -213,6 +214,11 @@ MISSING_BLOCK = {"rules": []}             # stands in for a block the product do
 def split_blocks(current_filter):
     """Return (block 1, block 2) of a current filter; block 2 is the one with the DEC row."""
     blocks = current_filter.get("rules", [])   # Match all or Match any at the top: the template writes Match any
+    rows_at_top = [item for item in blocks if "rules" not in item]
+    if rows_at_top:                            # rows straight under the top, with no group around them (e.g. a seed)
+        if len(rows_at_top) != len(blocks):
+            raise SkipProduct("it mixes single rows and blocks at the top level")
+        blocks = [{"condition": current_filter.get("condition"), "rules": blocks}]   # treat them as one block
     if not blocks:
         raise SkipProduct("it has no rule blocks")
     if len(blocks) > 2:
@@ -263,10 +269,18 @@ def product_code(block_1, block_2):
     return code
 
 
+def is_seed(block):
+    """Return True for a block that holds only the DEC row (maybe with an asset-type row): a new product's seed."""
+    keys = [row.get("key") for row in block.get("rules", [])]
+    return DEC_KEY in keys and all(key in (DEC_KEY, "__typeName.keyword") for key in keys)
+
+
 def current_schemas(block):
     """Return the schemas a block lists ([] means All schemas), or None if the product has no such block."""
     if block is MISSING_BLOCK:
         return None
+    if find_row(block, ["hierarchy"]) is None and is_seed(block):
+        return []                         # a seed (just the DEC row) doesn't restrict schemas
     return listed_schemas(hierarchy_of(block))
 
 
@@ -452,6 +466,7 @@ def process_product(client, product, only, apply, force=False):
         old_block_2 = current_schemas(block_2)
     except SkipProduct as reason:
         if not force:
+            reason.code = code
             raise
         old_block_1 = old_block_2 = None      # --force: the old rows are only for printing, so carry on
         forced_past = reason
@@ -461,7 +476,11 @@ def process_product(client, product, only, apply, force=False):
     new_rules = build_dsl_rules(code, raw_schemas)
     old_dsl = json.loads(product.data_product_assets_d_s_l)
     new_dsl = json.loads(product.data_product_assets_d_s_l)   # a second copy, the one we change
-    must = rules_slot(new_dsl)
+    try:
+        must = rules_slot(new_dsl)
+    except SkipProduct as reason:
+        reason.code = code
+        raise
 
     if new_filter == old_filter and new_rules == must[0]:
         print(f"{code}  {product.name}: unchanged")
@@ -511,7 +530,7 @@ def main():
         try:
             status = process_product(client, product, args.only, args.apply, args.force)
         except SkipProduct as reason:
-            if not args.only:
+            if not args.only or reason.code == args.only.upper():
                 print(f"SKIP  {product.name}: {reason}")
                 counts["skipped"] += 1
             continue
@@ -522,7 +541,7 @@ def main():
         if status != "filtered":
             counts[status] += 1
 
-    if args.only and counts["changed"] + counts["unchanged"] + counts["failed"] == 0:
+    if args.only and counts["changed"] + counts["unchanged"] + counts["skipped"] + counts["failed"] == 0:
         print(f"No product with code {args.only.upper()} was processed. "
               "Run without --only to see whether it was skipped, and why.")
     changed_word = "changed" if args.apply else "would change"
